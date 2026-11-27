@@ -3,8 +3,7 @@
   RoboCup Junior Soccer Vision（原 Open 赛项）视觉项目，移植自基于 Jetson Nano 的
   [ssl-detector](https://github.com/jgocm/ssl-detector) 开源项目（原版含 TensorRT / 模型训练产物 / Jetson 安装文档）。
 
-  本目录只保留 **Arduino UNO-Q 上运行所需** 的内容，检测方案由 TensorRT SSD 模型
-  推理改为 **OpenCV HSV 颜色检测**（黄色高尔夫球）。
+  本目录只保留 **Arduino UNO-Q 上运行所需** 的内容。
 
   ## 目录结构
 
@@ -111,15 +110,6 @@
     视觉8FPS只更新目标；控制进程监控视觉心跳，超时自动安全停车（watchdog）
   - **比赛模式**：无头（去imshow/print）、日志降级、加散热、nice -n -5 提控制进程优先级
   - **彩排**：全进程30分钟连跑，监控 free -h / top / 温度 / swapon -s
-
-  ## 与原 Jetson 版的差异
-
-  | 原版（Jetson Nano）                            | 本版（UNO-Q）                                            |
-  | ---------------------------------------------- | -------------------------------------------------------- |
-  | TensorRT SSD-MobileNetV2 目标检测（.trt 引擎） | OpenCV HSV 颜色检测（无模型文件）                        |
-  | pycuda / tensorrt / 自编译 TFLiteNMS 插件      | 仅 numpy / opencv / scikit-learn（+可选 ai-edge-litert） |
-  | stage1~4 状态机入口（protobuf UDP 发给下位机） | 检测+定位已通，状态机/通信层待移植                       |
-  | 相机标定（C922，configs/ 内参数）              | 当前使用单位阵临时参数（test_main 内 fake_*）            |
 
   ## 待办 / 已知问题
 
