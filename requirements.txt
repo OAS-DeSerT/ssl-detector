@@ -1,0 +1,11 @@
+# ssl-detector-master (Arduino UNO-Q port) Python dependencies
+# Reconstruct the board environment with:
+#   python3 -m venv pyenv && source pyenv/bin/activate
+#   pip install -r requirements.txt
+numpy==1.26.4
+opencv-python==4.11.0.86
+scikit-learn==1.7.2
+
+# 路线A（原版TFLite模型推理，恢复球/门/机器人三类检测）额外需要，二选一：
+# ai-edge-litert        # 新版LiteRT，PyPI有linux_aarch64轮子（推荐）
+# tflite-runtime        # 旧包（google-coral索引：--index-url https://google-coral.github.io/py-repo/）

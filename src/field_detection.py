@@ -3,6 +3,16 @@ import cv2
 import os
 
 class FieldDetection():
+    """
+    场地边界/白线检测（垂直扫描线法，numpy向量化版）
+
+    算法语义与原逐像素版完全一致：
+    - 边界点：每根扫描线自底向上，找第一条长度 > min_wall_length 的连续黑像素段，
+      取该段最靠下（最贴近图像底部）的像素作为围墙点；
+    - 白线点：自底向上扫描非黑像素，遇到非绿起段、遇绿收段（黑像素视作透明断点），
+      段长在 (min_line_length, max_line_length) 开区间内时记录段内像素平均行号。
+    向量化后不再对原图做分割喷涂，调用方图像不会被修改。
+    """
     def __init__(
             self,
             vertical_lines_offset = 240,
@@ -26,20 +36,20 @@ class FieldDetection():
         self.vertical_lines_offset = int(vertical_lines_offset)
 
         self.mask_points = []
-    
+
     def isBlack(self, src):
         blue, green, red = src
         if green < 50 and red < 50 and blue < 50:
             return True
         else:
             return False
-    
+
     def isGreen(self, src):
         blue, green, red = src
         if green > 90 and red < 110:
             return True
         else:
-            return False     
+            return False
 
     def isWhite(self, src):
         blue, green, red = src
@@ -48,132 +58,57 @@ class FieldDetection():
         else:
             return False
 
-    def segmentPixel(self, src):
-        if self.isWhite(src):
-            color = self.WHITE
-            return color        
-        elif self.isBlack(src):
-            color = self.BLACK
-            return color
-        elif self.isGreen(src):
-            color = self.GREEN
-            return color
-        else:
-            return src
-    
-    def segmentField(self, src):
-        """
-        Make description here
-        """
-        # make copy from source image for segmentation
-        # segmented_img = src.copy()
-        segmented_img = src
-
-        # height and width from image resolution
-        height, width = src.shape[0], src.shape[1]
-
-        for line_x in range(self.vertical_lines_offset+5, width, self.vertical_lines_offset):
-             # segment vertical lines
-            for pixel_y in range(0, height):
-                pixel = src[pixel_y, line_x]
-                color = self.segmentPixel(pixel)
-                segmented_img[pixel_y, line_x] = color
-
-        return segmented_img        
-            
-    def fieldWallDetection(self, src):
-        """
-        Make descripition here
-        """
-        # height and width from image resolution
-        height, width = src.shape[0], src.shape[1]
-
-        # wall detection points
-        boundary_points = []
-
-        for line_x in range(self.vertical_lines_offset+5, width, self.vertical_lines_offset):
-            wall_points = []
-            for pixel_y in range(height-1, 0, -1):
-                pixel = src[pixel_y, line_x]
-                if len(wall_points)>self.min_wall_length:
-                    boundary_points.append(wall_points[0])
-                    break
-                elif self.isBlack(pixel):
-                    wall_points.append([pixel_y, line_x])
-                else:
-                    wall_points = []
-
-        return boundary_points
-
-    def fieldLineDetection(self, src):
-        """
-        Make descripition here
-        """
-        # height and width from image resolution
-        height, width = src.shape[0], src.shape[1]
-
-        # field lines detection points
-        field_line_points = []
-
-        for line_x in range(self.vertical_lines_offset+5, width, self.vertical_lines_offset):
-            field_line = False
-            line_points = []
-            for pixel_y in range(height-1, 0, -1):
-                pixel = src[pixel_y, line_x]
-                if not self.isBlack(pixel):
-                    # check white->green border
-                    if not self.isGreen(pixel) and field_line == False:
-                        field_line = True
-                    # check white->green border
-                    elif self.isGreen(pixel) and field_line == True:
-                        field_line = False
-                        # check white line length (width)
-                        if len(line_points)>self.min_line_length and len(line_points)<self.max_line_length:
-                            line_y = [point[0] for point in line_points]
-                            point = int(np.mean(line_y)), line_x
-                            field_line_points.append(point)
-                        line_points = []
-
-                    if field_line == True:
-                        line_points.append([pixel_y, line_x])
-
-        return field_line_points      
+    def _scanColumns(self, width):
+        # 与原版一致的扫描列：从 offset+5 开始，每 offset 一根
+        return range(self.vertical_lines_offset + 5, width, self.vertical_lines_offset)
 
     def detectFieldLinesAndBoundary(self, src):
         """
-        Make description here
+        返回 (boundary_points, line_points)，元素均为 (row, col)，
+        与原逐像素实现输出格式一致
         """
-        segmented_img = self.segmentField(src)
-        boundary_points = self.fieldWallDetection(segmented_img)
-        field_line_points = self.fieldLineDetection(segmented_img)
-        return boundary_points, field_line_points     
-
-    def detectFieldLinesAndBoundaryMerged(self, src):
-        """
-        Make description here
-        """
-        # height and width from image resolution
         height, width = src.shape[0], src.shape[1]
 
-        # wall detection points
+        # 一次性构建整幅布尔掩码（行范围与原扫描范围一致：1..height-1）
+        b = src[1:height, :, 0].astype(np.int16)
+        g = src[1:height, :, 1].astype(np.int16)
+        r = src[1:height, :, 2].astype(np.int16)
+        black = (b < 50) & (g < 50) & (r < 50)
+        green = (g > 90) & (r < 110)
+
         boundary_points = []
+        line_points = []
 
-        # field lines detection points
-        field_line_points = []
+        for line_x in self._scanColumns(width):
+            # ---------- 边界（围墙）：底部起第一条足够长的连续黑段 ----------
+            col_black = black[:, line_x]
+            idx = np.flatnonzero(col_black)
+            if idx.size:
+                breaks = np.flatnonzero(np.diff(idx) > 1)
+                runs = np.split(idx, breaks + 1) if idx.size > 1 else [idx]
+                for run in runs[::-1]:  # 自底向上（行号大到小）
+                    # 原实现需在段后还有一次迭代才会记录：段的顶端行号>=2（局部>=1）
+                    if run.size > self.min_wall_length and run[0] >= 1:
+                        # wall_points[0] = 段内最先扫到的像素 = 最靠下的黑像素
+                        boundary_points.append((int(run[-1]) + 1, line_x))
+                        break
 
-        for line_x in range(self.vertical_lines_offset+5, width, self.vertical_lines_offset):
-            wall_points = []
-            for pixel_y in range(height-1, 0, -1):
-                pixel = src[pixel_y, line_x]
-                if len(wall_points)>self.min_wall_length:
-                    boundary_points.append(wall_points[0])
-                    break
-                elif self.isBlack(pixel):
-                    wall_points.append([pixel_y, line_x])
-                else:
-                    wall_points = []
-        
-        return boundary_points, field_line_points       
+            # ---------- 白线：非黑序列上被绿色收尾的非绿段（可跨黑点） ----------
+            col_nb = ~black[:, line_x]
+            nb_idx = np.flatnonzero(col_nb)
+            if nb_idx.size:
+                seq = nb_idx[::-1]        # 自底向上的非黑行序列
+                gvals = green[seq, line_x]
+                gp = np.flatnonzero(gvals)
+                prev = -1
+                for gi in gp:
+                    run_len = gi - prev - 1
+                    if run_len > self.min_line_length and run_len < self.max_line_length:
+                        rows = seq[prev + 1:gi] + 1  # 还原真实行号
+                        line_points.append((int(np.mean(rows)), line_x))
+                    prev = gi
+
+        return boundary_points, line_points
 
 
 if __name__ == "__main__":
@@ -188,7 +123,6 @@ if __name__ == "__main__":
 
     img = cv2.imread(IMG_PATH)
     height, width = img.shape[0], img.shape[1]
-    alpha = 0.01
 
     # FIELD DETECTION TESTS
     field_detector = FieldDetection(
@@ -207,7 +141,7 @@ if __name__ == "__main__":
         for point in line_points:
             pixel_y, pixel_x = point
             img[pixel_y, pixel_x] = field_detector.RED
-            
+
         cv2.imshow(WINDOW_NAME, img)
 
         key = cv2.waitKey(-1) & 0xFF

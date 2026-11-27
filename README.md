@@ -1,214 +1,134 @@
-# SSL-Detector
-Object Detection and Localization for RoboCup Small Size League (SSL)
+- # ssl-detector-master（Arduino UNO-Q 移植版）
 
-This project was developed and tested on a 4GB NVIDIA Jetson Nano using [Jetpack 4.6.1](https://developer.nvidia.com/embedded/jetpack-sdk-461)
+  RoboCup Junior Soccer Vision（原 Open 赛项）视觉项目，移植自基于 Jetson Nano 的
+  [ssl-detector](https://github.com/jgocm/ssl-detector) 开源项目（原版含 TensorRT / 模型训练产物 / Jetson 安装文档）。
 
-Related publications:
-- [An Embedded Monocular Vision Approach for Ground-Aware Objects Detection and Position Estimation](https://arxiv.org/abs/2207.09851)
-- [Towards an Autonomous RoboCup Small Size League Robot](https://ieeexplore.ieee.org/document/9996004)
+  本目录只保留 **Arduino UNO-Q 上运行所需** 的内容，检测方案由 TensorRT SSD 模型
+  推理改为 **OpenCV HSV 颜色检测**（黄色高尔夫球）。
 
-## Overview
-In the [RoboCup Small Size League (SSL)](https://ssl.robocup.org/), teams are encouraged to propose solutions for executing basic soccer tasks inside the SSL field using only embedded sensing information for the [Vision Blackout Challenge](https://ssl.robocup.org/robocup-2022-technical-challenges/). We propose an embedded monocular vision approach for detecting objects and estimating relative positions inside the soccer field.
+  ## 目录结构
 
-### Proposed Approach
-During soccer matches and especially for the Vision Blackout challenge, SSL objects mostly lay on the soccer field, and we exploit this prior knowledge for proposing a monocular vision solution for detecting and estimating their relative positions to the robot:
-- Camera is fixed to the robot and its intrinsic and extrinsic parameters are obtained using calibration and pose computation techniques from the Open Computer Vision Library (OpenCV);
-- SSD MobileNet v2 is used for detecting objects' 2D bounding boxes on camera frames;
-- Linear regression is applied to the bounding box’s coordinates, assigning a point on the field that corresponds to the object’s bottom center, which has its relative position to the camera, and, therefore, to the robot, estimated using pre-calibrated camera parameters;
-- The system achieves real-time performance with an average processing speed of 30 frames per second and 10.8 Watts of power consumption. 
+  ```
+  ├── requirements.txt          # Python 依赖（板上重建环境用）
+  ├── src/
+  │   ├── test_main.py         # ★ UNO-Q 主入口：MJPG采集 + HSV小球检测 + 场地线 + 坐标定位
+  │   ├── test_tflite.py            # TFLite主入口：原版ssdlite模型，球/门/机器人三类检测
+  │   ├── object_detection_uno.py   # HSV颜色检测器（替代TensorRT DetectNet，保持调用接口兼容）
+  │   ├── object_detection_tflite.py# TFLite检测器（跑原版model.tflite，接口与HSV版一致）
+  │   ├── field_detection.py        # 场地边界/白线检测（垂直扫描线）
+  │   ├── object_localization.py    # Camera像素反投影 + 关键点回归（sklearn）
+  │   ├── test_camera.py           # GStreamer UDP 采集预览调试工具
+  │   ├── test_mjpg.py        # 纯MJPG采集测速工具
+  │   ├── camera_calibration.py     # 相机标定工具（控制层，备用）
+  │   ├── entities.py / navigation.py / fsm.py / interface.py   # 机器人状态机/控制层（后续移植用）
+  │   └── communication_proto.py / CommTypes_pb2.py             # 原protobuf UDP通信（备用，见下方说明）
+  ├── configs/                  # 场地尺寸 + 相机标定参数（原Jetson标定结果，UNO标定后替换）
+  ├── models/
+  │   ├── ssl_labels.txt        # 检测标签
+  │   ├── ssdlite_mobilenet_v2_300x300_ssl.tflite  # 原版SSD模型（TFLite，含NMS）
+  │   └── regression_weights.txt# 检测框->像素回归权重（原方案，备用）
+  └── communication/            # CommTypes.proto 及编译/网络配置脚本
+  ```
 
-The following figure illustrates a scheme for the proposed method:
+  ## 板上环境
 
-![pipeline](https://github.com/jgocm/ssl-detector/blob/master/images/pipeline.png)
+  测试环境：Python 3.13（Linux），依赖见 `requirements.txt`：
 
-The Nano sends target positions and kicking commands to the robot's microncontroller through UDP socket, enabling it execute basic soccer tasks autonomously:
+  ```bash
+  python3 -m venv pyenv
+  source pyenv/bin/activate
+  pip install -r requirements.txt
+  ```
 
-|  Task  |   Video  |
-|--------|----------|
-| <a>**Grabbing A Stationary Ball**</a> | <a href="https://github.com/jgocm/ssl-detector/blob/master/images/stage1.gif" target="_blank"><img src=https://github.com/jgocm/ssl-detector/blob/master/images/stage1.gif width="300"></a> |
-| <a>**Scoring On An Empty Goal**</a> | <a href="https://github.com/jgocm/ssl-detector/blob/master/images/stage2.gif" target="_blank"><img src=https://github.com/jgocm/ssl-detector/blob/master/images/stage2.gif width="300"></a> |
+  ## 运行
 
-## Setup From Fresh Jetpack 4.6.1 Installation
+  ```bash
+  cd src
+  python3 test_main.py            # 主测试（HSV）：实时检测 + 场地坐标输出，按 q 退出
+  python3 test_tflite.py          # 主测试（TFLite）：原版ssdlite模型，球/门/机器人三类
+  python3 object_detection_uno.py # 仅小球HSV检测
+  python3 test_mjpg.py            # 仅采集测FPS
+  ```
 
-### Remove Unnecessary Libraries (Optional)
-```
-sudo apt remove libreoffice*
-sudo apt remove thunderbird
-sudo apt autoremove
-sudo apt-get update
-```
+  ### 路线A：跑原版 TFLite 模型（在UNO-Q上复现原版三类检测）
 
-### Add Swap Memory (Optional)
-Some applications require more than 4GB of memory to execute, so we recommend [creating a swap file](https://forums.developer.nvidia.com/t/creating-a-swap-file/65385)
+  模型 `models/ssdlite_mobilenet_v2_300x300_ssl.tflite` 取自原版项目（内置NMS后处理），
+  板上部署三步：
 
-Execute following steps to add 4G of swap space:
-```
-sudo fallocate -l 4G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
+  ```bash
+  # 1. 装运行时（二选一；若cp313无轮子，用python3.11/3.10单独建venv）
+  pip install ai-edge-litert
+  # 或: pip install tflite-runtime --index-url https://google-coral.github.io/py-repo/
+  
+  # 2. 单检测器验证：看模型签名与类别id（球应报 class 1；若报 0，
+  #    把 object_detection_tflite.py 的 class_id_offset 改为 1）
+  python3 src/object_detection_tflite.py
+  
+  # 3. 完整管线实测帧率
+  python3 src/test_tflite.py
+  ```
 
-```
+  按实测 `Infer` 耗时判定：
 
-`free -m` will show the swap file is on. Jetson Nano usually comes with 2GB of swap, so after adding 4GB it should be around 6GB.
-You can also pull up the System Monitor, however this is only temporary. If you reboot, swap file is gone.
+  - **≤50ms（≥15 FPS）**：可直接以 TFLite 后端为主，进入数据重训阶段；
+  - **50~120ms**：能跑，先隔帧推理，再考虑 int8 量化（路线B）；
+  - **>120ms**：走 ncnn Vulkan（Adreno GPU）或 onnxruntime int8。
 
-Add the line `/swapfile none swap 0 0` to `/etc/fstab` file. Now you can reboot and your Swap will be activated.
+  注意：原模型权重是在 SSL 场地/视角下训练的，在 RCJ 场地上精度大概率下降；
+  帧率过关后，重训数据集才是恢复三类检测精度的关键（PC上训练，板子只跑推理）。
 
-### Install Fan Controller (Optional)
-If you have a PWM controlled fan, [Pyrestone fan controller](https://github.com/Pyrestone/jetson-fan-ctl.git) will automatically start the fan at boot time. 
+  ### UNO-Q 实测基准（640×480 MJPG，2026-11）
 
-Install dependencies:
-```
-sudo apt install python3-dev
-sudo apt install python3-pip
-```
+  | 环节                              | 耗时            | 说明                                |
+  | --------------------------------- | --------------- | ----------------------------------- |
+  | NN 推理（TFLite FP32，4线程）     | ~112ms          | 已占帧预算85%，下一步靠int8重训提速 |
+  | 场地线检测（numpy向量化后，隔帧） | ~11ms           | 向量化前为~104ms（纯Python逐像素）  |
+  | 端到端                            | **7.4~7.7 FPS** | 球检测score 0.98+，位置抖动±0.5px   |
 
-Clone Repo and run installation script:
-```
-git clone https://github.com/Pyrestone/jetson-fan-ctl.git
-cd jetson-fan-ctl/
-sudo ./install.sh
-```
+  线程数实测：4GB板 3线程与4线程统计打平（NN ~107~109ms，FPS ~7.8~8.0）；
+  早期"2GB上3线程慢6%"的数据受每帧额外打印输出干扰，不可作数。
+  **比赛多进程（视觉+控制+通信）建议固定 3 线程**：性能无损，留一核调度余量。
+  2GB与4GB版本实测无差异（同一QRB2210 SoC，管线峰值内存<1GB，容量不构成瓶颈）；
+  4GB价值在于多进程并发（视觉+控制+通信）与App Lab/Docker余量，不在推理帧率。
 
-### Install VSCode (Optional)
-VS Code can be download and installed directly from VS Code website.
+  ### 数据采集（标定/重训通用）
 
-More easily, [Jetson Hacks repo](https://github.com/JetsonHacksNano/installVSCode.git) contains a script for acquiring the latest compatible version.
+  ```bash
+  python3 test_capture.py              # 自动模式：每2秒存一张到 data/capture/
+  python3 test_capture.py 0 0          # 手动模式：按s存图，q退出
+  ```
 
-Clone Repo and run installation script:
-```
-git clone https://github.com/JetsonHacksNano/installVSCode.git
-cd installVSCode/
-sudo ./installVSCode.sh
-```
+  - 相机设备按实际情况修改脚本中的 `cv2.VideoCapture("/dev/video2", cv2.CAP_V4L2)`。
+  - 小球 HSV 阈值在 `object_detection_uno.py` 的 `lower_hsv / upper_hsv`（当前为
+    黄色球：H 5~18, S 120~255, V 100~255），光照变化时需重调。
+  - 最小检测面积 `min_area`（默认 450 像素²）可过滤远处噪点。
 
-### Add CUDA Directory
-Jetpack images already comes with CUDA Toolkit installed, you may check under `/usr/local/cuda` to verify that it’s there, but its [bashrc script may not contain CUDA directory](https://forums.developer.nvidia.com/t/cuda-nvcc-not-found/118068).
+  ### 比赛部署配置（UNO-Q 单板承载视觉+控制+通信）
 
-Check that your ~/.bashrc file has these lines at the end, and if not, add them and restart your terminal:
-```
-export PATH=/usr/local/cuda/bin${PATH:+:${PATH}}
-export LD_LIBRARY_PATH=/usr/local/cuda/lib64\
-                       ${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
-```
+  - **内存**：全链路 ~1.0~1.2GB，2GB 版够用（webserver/football-vision 不上板）
+  - **CPU**：NN 3线程 ~2.6核 + 采集/融合/策略/通信 ~0.5核 ≈ 3.1/4核，留一核余量
+  - **架构**：视觉进程与控制进程分离；控制进程独立跑100Hz环（odom+IMU融合、指令下发），
+    视觉8FPS只更新目标；控制进程监控视觉心跳，超时自动安全停车（watchdog）
+  - **比赛模式**：无头（去imshow/print）、日志降级、加散热、nice -n -5 提控制进程优先级
+  - **彩排**：全进程30分钟连跑，监控 free -h / top / 温度 / swapon -s
 
-### TensorRT Setup
-We generate TensorRT models from a ONNX file converted from TensorFlow Lite. However, [NonMaxSuppression operation is still in tests in TensorRT 8.2](https://github.com/onnx/onnx-tensorrt/blob/8.2-GA/docs/operators.md), so it is not possible to run the detection model. TensorRT's batchedNMSPlugin and nmsPlugin are not compatible with TensorFlow Lite's TFLite_Detection_PostProcess. Therefore, create a plugin TFLiteNMS_TRT to run the TensorFlow Lite detection model.
+  ## 与原 Jetson 版的差异
 
-Reference: [TensorRT (TensorFlow 1 TensorFlow Lite Detection Model)](https://github.com/NobuoTsukamoto/tensorrt-examples/blob/main/python/detection/README.md)
+  | 原版（Jetson Nano）                            | 本版（UNO-Q）                                            |
+  | ---------------------------------------------- | -------------------------------------------------------- |
+  | TensorRT SSD-MobileNetV2 目标检测（.trt 引擎） | OpenCV HSV 颜色检测（无模型文件）                        |
+  | pycuda / tensorrt / 自编译 TFLiteNMS 插件      | 仅 numpy / opencv / scikit-learn（+可选 ai-edge-litert） |
+  | stage1~4 状态机入口（protobuf UDP 发给下位机） | 检测+定位已通，状态机/通信层待移植                       |
+  | 相机标定（C922，configs/ 内参数）              | 当前使用单位阵临时参数（test_main 内 fake_*）            |
 
-To build TensorRT with the plugin, follow these steps:
+  ## 待办 / 已知问题
 
-1. Jetson's pre-installed CMake is 3.10.2, but TensorRT requires 3.13 or higher, so install cmake it from snap:
-```
-sudo apt remove cmake
-sudo snap install cmake --classic
-sudo reboot
-```
+  - [ ] UNO-Q 相机实际标定：用 `camera_calibration.py` 重新标定后替换 test_main中的
+        `fake_camera_matrix` / `fake_init_pos` 临时参数，坐标输出才有真实物理意义。
+  - [ ] 控制层移植：`fsm.py` / `navigation.py` / `entities.py` 已保留（纯 Python，
+        不依赖 TensorRT），接上通信后即可复用原 Vision Blackout 状态机。
+  - [ ] 重训数据集：用 `test_capture.py` 在 RCJ 场地采集帧（含球/门/机器人），
+        PC 上训练后导出 int8 tflite 替换现有模型——速度（~112ms→40~60ms）和精度一起解决。
+  - [ ] 通信方案选型：原 `communication_proto.py` 依赖 protobuf（板子未安装）；
+        新 UDP 通信见工作区 `skuba_ssl_communication-udp-dev` 项目。
 
-2. Clone this repo:
-```
-git clone https://github.com/jgocm/ssl-detector.git
-cd ssl-detector/
-```
-
-3. Build TensorRT:
-```
-export TRT_LIBPATH=`pwd`/TensorRT
-export PATH=${PATH}:/usr/local/cuda/bin
-cd $TRT_LIBPATH
-mkdir -p build && cd build
-cmake .. -DTRT_LIB_DIR=$TRT_LIBPATH -DTRT_OUT_DIR=`pwd`/out -DTRT_PLATFORM_ID=aarch64 -DCUDA_VERSION=10.2 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=/usr/bin/gcc
-make -j3
-```
-
-4. Copy the plugin from TensorRT folder and replace the existing one (for Jetpack 4.6.1 TensorRT version is 8.2.0):
-```
-sudo cp out/libnvinfer_plugin.so.8.2.0 /usr/lib/aarch64-linux-gnu/libnvinfer_plugin.so.8.2.0
-sudo rm /usr/lib/aarch64-linux-gnu/libnvinfer_plugin.so.8
-sudo ln -s /usr/lib/aarch64-linux-gnu/libnvinfer_plugin.so.8.2.0 /usr/lib/aarch64-linux-gnu/libnvinfer_plugin.so.8
-```
-
-5. Install [pycuda](https://forums.developer.nvidia.com/t/pycuda-installation-failure-on-jetson-nano/77152/22)
-```
-sudo pip3 install --global-option=build_ext --global-option="-I/usr/local/cuda/include" --global-option="-L/usr/local/cuda/lib64" pycuda
-```
-
-6. Convert ONNX model to TRT:
-```
-cd /home/$USER/ssl-detector/src/
-python3 convert_onnxgs2trt.py \
-    --model ../models/ssdlite_mobilenet_v2_300x300_ssl/onnx/model_gs.onnx \
-    --output ../models/ssdlite_mobilenet_v2_300x300_fp16.trt \
-    --fp16
-```
-
-### Testing SSL Detector
-To test real-time object detection and localization run `object_localization.py` script from the root folder:
-```
-cd ssl-detector/
-python3 src/object_localization.py
-```
-
-Bounding boxes and ball position are shown on screen based on RoboCIn SSL robot dimensions and Logitech C922 camera parameters. Next sections explain how to calibrate camera intrinsic and extrinsic parameters.
-
-### Camera Intrinsic Parameters Calibration
-Follow the procedures from: [Camera Calibration using OpenCV](https://learnopencv.com/camera-calibration-using-opencv/).
-
-Pay attention to:
-1. Any [checkerboard pattern](https://markhedleyjones.com/projects/calibration-checkerboard-collection) can be used, but the script has to be configured accordingly to the **number of inside vertices and distance between vertices**. If using the "A4 - 25mm squares - 7x10 vertices, 8x11 squares" pattern, for instance, dimensions will be:
-```
-# Defining the dimensions of checkerboard
-CHECKERBOARD = (7,10)
-criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 25, 0.001)
-```
-
-2. When capturing images of the checkerboard from different viewpoints (20 should be enough), **remember to configure the camera to the same resolution that will used for localization when capturing the images** (ours is 640x480).
-
-### Camera Extrinsic Parameters Calibration
-After intrinsic parameters calibration, the camera gets mounted onto the robot and we estimate its extrinsic parameters.
-
-We place the robot at a known position for evaluating the results of the calibration, point it to the goal direction and run `camera_calibration.py`.
-
-Even though **only 4 points are needed for calibrating the camera**, up to 10 reference points on the field can be marked on the screen:
-```
-reference_points = [
-    'Field Left Corner',
-    'Penalty Area Upper Left Corner',
-    'Goal Bottom Left Corner',
-    'Goal Bottom Center',
-    'Goal Bottom Right Corner',
-    'Penalty Area Upper Right Corner',
-    'Field Right Corner',
-    'Penalty Area Lower Left Corner',
-    'Penalty Area Lower Right Corner',
-    'Field Center'
-]
-```
-
-Their global positions are estimated from the field dimensions on `configs/field_configs.py` and saved under [field_points3d.txt](https://github.com/jgocm/ssl-detector/blob/master/configs/field_points3d.txt).
-
-At the calibration screen, the current reference point to be marked is shown on the upper left corner and the following mouse/keyboard commands are available:
-- 'left mouse click': moves the marker to mouse cursor current position
-- 'w/a/s/d' or arrow keys: move the marker 1 pixel from its current position
-- 'space': places the marker on current position
-- 'backspace': removes last marker
-- 'enter': skips the current reference point
-- 's': saves calibration parameters after all points are collected and prints camera translation (in mm) and rotation angles (in degrees) on terminal
-
-The following image shows our currently used camera calibration procedure using 4 points only:
-![image](https://user-images.githubusercontent.com/85940536/175784504-eb46bc5c-2b74-451a-97bb-a792cc973289.png)
-
-Tips that improve accuracy:
-1. Aligning the camera with the field axis helps a lot.
-2. Marking points with precision impacts the calibration, so we recommend using points that are easier to identify: Field Corners, Goal Corners and Penalty Area Lower Corners
-3. After saving, check if camera rotation and position results match with your setup. If not, try erasing points ('backspace') and redo calibration. Errors should be less than 10 mm for position and 1 degree for rotation angles.
-
-
-## References
-- [Jetpack 4.6.1](https://developer.nvidia.com/embedded/jetpack-sdk-461)
-- [TensorRT Examples](https://github.com/NobuoTsukamoto/tensorrt-examples)
-- [TensorRT](https://github.com/NVIDIA/TensorRT)
-- [Pyrestone Fan Controller](https://github.com/Pyrestone/jetson-fan-ctl.git)
-- [Camera Calibration using OpenCV](https://learnopencv.com/camera-calibration-using-opencv/)
